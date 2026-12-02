@@ -66,15 +66,27 @@ public class ParkingLotSystem {
             return Optional.empty();
         }
         
-        Optional<ParkingSlot> selectedSlot = allocationStrategy.findSlot(availableSlots, vehicle);
+        // Pick a candidate, claim it with CAS; if another thread won it, retry with the next candidate
+        ParkingSlot slot = null;
+        while (slot == null && !availableSlots.isEmpty()) {
+            Optional<ParkingSlot> selectedSlot = allocationStrategy.findSlot(availableSlots, vehicle);
+            if (selectedSlot.isEmpty()) {
+                return Optional.empty();
+            }
+            if (selectedSlot.get().tryOccupy(vehicle)) {
+                slot = selectedSlot.get();
+            } else {
+                availableSlots = new ArrayList<>(availableSlots);
+                availableSlots.remove(selectedSlot.get());
+            }
+        }
         
-        if (selectedSlot.isEmpty()) {
+        if (slot == null) {
+            notifyObservers(observer -> observer.onParkingFull());
             return Optional.empty();
         }
         
-        ParkingSlot slot = selectedSlot.get();
-        slot.parkVehicle(vehicle);
-        
+        // Ticket is only built after the slot CAS succeeded, so ticket and slot cannot diverge
         String ticketId = "TKT" + String.format("%06d", ticketCounter.getAndIncrement());
         ParkingTicket ticket = new ParkingTicket(
             ticketId, vehicle, slot.getAddress(), LocalDateTime.now(), entryGate
@@ -97,7 +109,9 @@ public class ParkingLotSystem {
             return Optional.empty();
         }
         
-        slot.get().removeVehicle();
+        if (slot.get().release().isEmpty()) {
+            return Optional.empty();
+        }
         LocalDateTime exitTime = LocalDateTime.now();
         double fee = pricingStrategy.calculateFee(ticket, exitTime);
         

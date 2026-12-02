@@ -1,43 +1,46 @@
 import java.util.*;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class ParkingSlot {
     private final SlotAddress address;
     private final SlotType slotType;
     private final Set<SlotFeature> features;
-    private SlotState currentState;
+    private final AtomicReference<SlotState> currentState;
     
     public ParkingSlot(SlotAddress address, SlotType slotType, Set<SlotFeature> features) {
         this.address = Objects.requireNonNull(address);
         this.slotType = Objects.requireNonNull(slotType);
         this.features = EnumSet.copyOf(features);
-        this.currentState = new AvailableState();
+        this.currentState = new AtomicReference<>(new AvailableState());
     }
     
     // State transition methods
     public boolean canAccommodate(Vehicle vehicle) {
-        return currentState.canAccommodate(this, vehicle);
+        return currentState.get().canAccommodate(this, vehicle);
     }
     
-    public void parkVehicle(Vehicle vehicle) {
-        currentState.parkVehicle(this, vehicle);
+    // Lock-free free -> occupied. False if the slot is taken, lost the race, or cannot fit the vehicle.
+    public boolean tryOccupy(Vehicle vehicle) {
+        return currentState.get().tryOccupy(this, vehicle);
     }
     
-    public Vehicle removeVehicle() {
-        return currentState.removeVehicle(this);
+    // Lock-free occupied -> free. Empty if the slot was already free (double release is a no-op).
+    public Optional<Vehicle> release() {
+        return currentState.get().tryRelease(this);
     }
     
     public boolean isAvailable() {
-        return currentState.isAvailable();
+        return currentState.get().isAvailable();
     }
     
-    void setState(SlotState state) {
-        this.currentState = state;
+    boolean compareAndSetState(SlotState expected, SlotState next) {
+        return currentState.compareAndSet(expected, next);
     }
     
     // Getters
     public SlotAddress getAddress() { return address; }
     public SlotType getSlotType() { return slotType; }
     public Set<SlotFeature> getFeatures() { return EnumSet.copyOf(features); }
-    public SlotState getCurrentState() { return currentState; }
+    public SlotState getCurrentState() { return currentState.get(); }
 }

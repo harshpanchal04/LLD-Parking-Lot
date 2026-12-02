@@ -1,3 +1,5 @@
+import java.util.Optional;
+
 class AvailableState implements SlotState {
     @Override
     public boolean canAccommodate(ParkingSlot slot, Vehicle vehicle) {
@@ -8,16 +10,16 @@ class AvailableState implements SlotState {
     }
     
     @Override
-    public void parkVehicle(ParkingSlot slot, Vehicle vehicle) {
+    public boolean tryOccupy(ParkingSlot slot, Vehicle vehicle) {
         if (!canAccommodate(slot, vehicle)) {
-            throw new IllegalStateException("Vehicle cannot be accommodated in this slot");
+            return false;
         }
-        slot.setState(new OccupiedState(vehicle));
+        return slot.compareAndSetState(this, new OccupiedState(vehicle));
     }
     
     @Override
-    public Vehicle removeVehicle(ParkingSlot slot) {
-        throw new IllegalStateException("No vehicle to remove from available slot");
+    public Optional<Vehicle> tryRelease(ParkingSlot slot) {
+        return Optional.empty();
     }
     
     @Override

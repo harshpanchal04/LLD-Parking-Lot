@@ -343,29 +343,22 @@ EV vehicles have an **additional constraint**: they require a slot with `SlotFea
 | `EnumSet.copyOf()` | `ParkingSlot.getFeatures()` | Defensive copy prevents external mutation |
 | Immutable value objects | `Vehicle`, `ParkingTicket`, `SlotAddress` | Inherently thread-safe — no mutable state |
 
-### ⚠️ Known Race Condition
+### ✅ Fixed: `parkVehicle()` check-then-act race
 
-The `parkVehicle()` method contains a **check-then-act** race:
+Originally two threads could pick the same slot from the same snapshot of available slots. On the pre-fix code this surfaced as `IllegalStateException: Slot is already occupied`, or as two tickets issued for one slot.
 
-```java
-// Thread A                              // Thread B
-List<ParkingSlot> available = getAll();  //
-                                         // List<ParkingSlot> available = getAll();
-Optional<ParkingSlot> slot = find(avail);//
-                                         // Optional<ParkingSlot> slot = find(avail);
-slot.get().parkVehicle(vehicle);          // ← Same slot!
-                                         // slot.get().parkVehicle(vehicle); ← CONFLICT
-```
+Fix (lock-free, no `synchronized`):
 
-**Impact:** Two threads could select the same slot, and the second `parkVehicle()` call throws `IllegalStateException` ("Slot is already occupied") because `OccupiedState.parkVehicle()` rejects double-parking.
+- `ParkingSlot` holds its `SlotState` in an `AtomicReference<SlotState>`.
+- `ParkingSlot.tryOccupy(vehicle)` does `compareAndSet(AvailableState, OccupiedState)` and returns `false` if the slot is taken, lost the race, or does not fit the vehicle.
+- `ParkingSlot.release()` does `compareAndSet(OccupiedState, AvailableState)` and returns `Optional.empty()` on a double release, so state cannot be corrupted.
+- `parkVehicle()` asks the allocation strategy for a candidate and calls `tryOccupy`. On CAS failure it drops that candidate and retries with the next one. When none is left it notifies `onParkingFull()` and returns `Optional.empty()` (existing "lot full" contract).
+- The ticket is built and registered only after a successful CAS, so a ticket can never exist for a slot the thread did not win.
+- `exitVehicle()` removes the ticket from `activeTickets` (atomic) and only then releases the slot; a failed release returns `Optional.empty()`.
 
-**Production fix:** Wrap slot selection + parking in a `synchronized` block or use `ReentrantLock` per slot:
+`SlotState.parkVehicle/removeVehicle` became `tryOccupy` (boolean) / `tryRelease` (Optional). `ParkingSlot.parkVehicle()/removeVehicle()` were replaced by `tryOccupy()/release()`.
 
-```java
-public synchronized Optional<ParkingTicket> parkVehicle(Vehicle vehicle, String entryGate) {
-    // ... existing logic becomes atomic
-}
-```
+Still not addressed: the `observers` list and the `pricingStrategy`/`allocationStrategy` fields (see verdict below).
 
 ### 🔒 Thread Safety Verdict
 
@@ -374,11 +367,22 @@ public synchronized Optional<ParkingTicket> parkVehicle(Vehicle vehicle, String 
 | Ticket ID generation | ✅ Atomic |
 | Map operations | ✅ Concurrent |
 | Value objects | ✅ Immutable |
-| `parkVehicle()` atomicity | ⚠️ Race condition |
+| `parkVehicle()` atomicity | ✅ CAS on slot state, retry next candidate |
 | Observer list | ⚠️ Not synchronized (add-during-iterate) |
 | `pricingStrategy` field | ⚠️ Not `volatile` |
 
-> This is intentional for an LLD demonstration. The race condition is documented as a discussion point for system design interviews.
+> Remaining gaps (observer list, non-volatile strategy fields) are left as-is.
+
+### Tests
+
+```bash
+mvn test        # JUnit 5; sources stay in the repo root, tests in src/test/java
+```
+
+- `ParkVehicleConcurrencyTest`: 50 threads released by a `CountDownLatch` against 10 slots (`@RepeatedTest(100)`): exactly 10 tickets, 40 rejections, 10 distinct slots. A second test (50 repeats) runs concurrent exits (including double exit of the same ticket) and parks and checks occupied count against live tickets.
+- `ParkingSlotTest`: CAS fails on an occupied slot, double release is safe.
+- Result on the fixed code: 154 tests, 0 failures (Docker, `maven:3.9-eclipse-temurin-21`).
+- Result on the pre-fix code (concurrency test only, 3 runs of 150 repetitions): 61, 72 and 64 failed or errored. Most were `IllegalStateException: Slot is already occupied`; a few were 11 tickets issued for 10 slots.
 
 ---
 
@@ -457,7 +461,7 @@ Ticket ID presented
 # Navigate to the project directory
 cd "LLD-Parking-Lot"
 
-# Compile all Java files
+# Compile all Java files (or `mvn test` to run the tests)
 javac *.java
 
 # Run the demo
@@ -556,7 +560,7 @@ LLD-Parking-Lot/
 | `ReservedState` / `MaintenanceState` | Add new `SlotState` | Medium |
 | `SlotFeature.HANDICAP_ACCESSIBLE` | Extend enum | Low |
 | `SMSNotificationObserver` | Add new `ParkingEventObserver` | Low |
-| Full thread safety | `synchronized` or `ReentrantLock` on `parkVehicle()` | Medium |
+| Thread-safe observers / volatile strategies | `CopyOnWriteArrayList`, `volatile` | Low |
 | Persistent storage | DAO layer beneath `ParkingLotSystem` | High |
 | REST API layer | Spring Boot controller wrapping the façade | High |
 

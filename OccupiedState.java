@@ -1,4 +1,5 @@
 import java.util.Objects;
+import java.util.Optional;
 
 class OccupiedState implements SlotState {
     private final Vehicle parkedVehicle;
@@ -13,14 +14,16 @@ class OccupiedState implements SlotState {
     }
     
     @Override
-    public void parkVehicle(ParkingSlot slot, Vehicle vehicle) {
-        throw new IllegalStateException("Slot is already occupied");
+    public boolean tryOccupy(ParkingSlot slot, Vehicle vehicle) {
+        return false;
     }
     
     @Override
-    public Vehicle removeVehicle(ParkingSlot slot) {
-        slot.setState(new AvailableState());
-        return parkedVehicle;
+    public Optional<Vehicle> tryRelease(ParkingSlot slot) {
+        if (slot.compareAndSetState(this, new AvailableState())) {
+            return Optional.of(parkedVehicle);
+        }
+        return Optional.empty();
     }
     
     @Override
