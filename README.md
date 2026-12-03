@@ -1,9 +1,9 @@
 # 🅿️ Parking Lot System — Low Level Design (LLD)
 
-A production-grade, multi-floor parking lot management system implemented in pure Java.  
+A multi-floor parking lot management system implemented in pure Java.  
 Built to demonstrate **6 Gang-of-Four design patterns**, all **5 SOLID principles**, and modern **OOP best practices** — with zero class inheritance and full composition-over-inheritance architecture.
 
-> **21 files · 6 design patterns · 0 inheritance · Pure Java (no frameworks)**
+> **20 Java files · 6 design patterns · 0 inheritance · Pure Java (no frameworks)**
 
 ---
 
@@ -95,18 +95,18 @@ Six design patterns are implemented across the codebase:
 ```
 SlotState (interface)
 ├── canAccommodate(slot, vehicle)
-├── parkVehicle(slot, vehicle)      ← triggers transition
-├── removeVehicle(slot)             ← triggers transition
+├── tryOccupy(slot, vehicle)        ← CAS transition, true if won
+├── tryRelease(slot)                ← CAS transition, Optional.empty if lost
 └── isAvailable()
 
-AvailableState                       OccupiedState
-├── canAccommodate → size+EV check   ├── canAccommodate → false
-├── parkVehicle → setState(Occupied) ├── parkVehicle → throws
-├── removeVehicle → throws           ├── removeVehicle → setState(Available)
-└── isAvailable → true               └── isAvailable → false
+AvailableState                           OccupiedState
+├── canAccommodate → size+EV check       ├── canAccommodate → false
+├── tryOccupy → CAS(this, Occupied)      ├── tryOccupy → false
+├── tryRelease → Optional.empty()        ├── tryRelease → CAS(this, Available)
+└── isAvailable → true                   └── isAvailable → false
 ```
 
-State transitions are **self-managing**: `AvailableState.parkVehicle()` creates a new `OccupiedState(vehicle)` and installs it via `slot.setState()`. No external coordinator required.
+State transitions are **self-managing**: `AvailableState.tryOccupy()` creates a new `OccupiedState(vehicle)` and installs it via `slot.compareAndSetState(this, next)`, which only succeeds if the slot is still in the state the caller observed. No external coordinator required.
 
 </details>
 
@@ -274,7 +274,7 @@ EV vehicles have an **additional constraint**: they require a slot with `SlotFea
 
 | Class | Type | Lines | Role |
 |-------|------|-------|------|
-| `SlotState` | Interface | 6 | Defines `canAccommodate`, `parkVehicle`, `removeVehicle`, `isAvailable` |
+| `SlotState` | Interface | 6 | Defines `canAccommodate`, `tryOccupy`, `tryRelease`, `isAvailable` |
 | `AvailableState` | Class | 27 | Handles size+EV matching, transitions to `OccupiedState` |
 | `OccupiedState` | Class | 34 | Blocks double-parking, transitions to `AvailableState` on removal |
 | `ParkingSlot` | Class | 43 | Context — delegates all behavior to current `SlotState` |
@@ -323,9 +323,9 @@ EV vehicles have an **additional constraint**: they require a slot with `SlotFea
 
 | Principle | Implementation |
 |-----------|----------------|
-| **Encapsulation** | `ParkingSlot.setState()` is package-private — only `SlotState` implementations can trigger transitions. `ParkingSlot.getFeatures()` returns a defensive copy via `EnumSet.copyOf()` |
+| **Encapsulation** | `ParkingSlot.compareAndSetState()` is package-private — only `SlotState` implementations can trigger transitions. `ParkingSlot.getFeatures()` returns a defensive copy via `EnumSet.copyOf()` |
 | **Abstraction** | Clients interact with `PricingStrategy` and `SlotAllocationStrategy` — implementation details are hidden behind interfaces |
-| **Polymorphism** | `ParkingSlot.parkVehicle()` invokes `currentState.parkVehicle()` — behavior changes entirely based on the runtime state object |
+| **Polymorphism** | `ParkingSlot.tryOccupy()` invokes `currentState.get().tryOccupy()` — behavior changes entirely based on the runtime state object |
 | **Composition over Inheritance** | **Zero `extends` on any concrete class.** `DynamicPricingStrategy` wraps `PricingStrategy` via composition, not inheritance. `ParkingSlot` composes `SlotState`, not extends it |
 | **Immutability** | `Vehicle`, `ParkingTicket`, and `SlotAddress` are all declared `final` with exclusively `final` fields and no setters |
 
@@ -343,29 +343,23 @@ EV vehicles have an **additional constraint**: they require a slot with `SlotFea
 | `EnumSet.copyOf()` | `ParkingSlot.getFeatures()` | Defensive copy prevents external mutation |
 | Immutable value objects | `Vehicle`, `ParkingTicket`, `SlotAddress` | Inherently thread-safe — no mutable state |
 
-### ⚠️ Known Race Condition
+### ✅ Fixed: `parkVehicle()` check-then-act race
 
-The `parkVehicle()` method contains a **check-then-act** race:
+Originally two threads could pick the same slot from the same snapshot of available slots. On the pre-fix code this surfaced as `IllegalStateException: Slot is already occupied`, or as two tickets issued for one slot.
 
-```java
-// Thread A                              // Thread B
-List<ParkingSlot> available = getAll();  //
-                                         // List<ParkingSlot> available = getAll();
-Optional<ParkingSlot> slot = find(avail);//
-                                         // Optional<ParkingSlot> slot = find(avail);
-slot.get().parkVehicle(vehicle);          // ← Same slot!
-                                         // slot.get().parkVehicle(vehicle); ← CONFLICT
-```
+Fix (lock-free, no `synchronized`):
 
-**Impact:** Two threads could select the same slot, and the second `parkVehicle()` call throws `IllegalStateException` ("Slot is already occupied") because `OccupiedState.parkVehicle()` rejects double-parking.
+- `ParkingSlot` holds its `SlotState` in an `AtomicReference<SlotState>`.
+- `ParkingSlot.tryOccupy(vehicle)` does `compareAndSet(AvailableState, OccupiedState)` and returns `false` if the slot is taken, lost the race, or does not fit the vehicle.
+- `ParkingSlot.release()` does `compareAndSet(OccupiedState, AvailableState)` and returns `Optional.empty()` on a double release, so state cannot be corrupted.
+- `parkVehicle()` asks the allocation strategy for a candidate and calls `tryOccupy`. On CAS failure it drops that candidate and retries with the next one; the loop is bounded by the initial candidate count. When none is left, or the strategy finds nothing after at least one lost CAS, it notifies `onParkingFull()` and returns `Optional.empty()` (existing "lot full" contract). A vehicle that never fit any slot returns empty without a full event.
+- No ticket without a won CAS: the ticket is built and registered only after a successful CAS. If anything after the CAS throws (e.g. an observer), the slot is released and the ticket removed before the exception propagates. `vehicle` and `entryGate` are null-checked up front.
+- `onParkingAvailable()` fires on the 0 -> 1 transition of an `AtomicInteger` free-slot counter, so two concurrent exits from a full lot fire it exactly once.
+- `Builder.build()` is one-shot (later builder calls throw `IllegalStateException`) and the lot copies floors and observers into unmodifiable lists. `pricingStrategy` and `allocationStrategy` are `volatile`.
+- `exitVehicle()` removes the ticket from `activeTickets` (atomic) and only then releases the slot; a failed release returns `Optional.empty()`.
 
-**Production fix:** Wrap slot selection + parking in a `synchronized` block or use `ReentrantLock` per slot:
+`SlotState.parkVehicle/removeVehicle` became `tryOccupy` (boolean) / `tryRelease` (Optional). `ParkingSlot.parkVehicle()/removeVehicle()` were replaced by `tryOccupy()/release()`.
 
-```java
-public synchronized Optional<ParkingTicket> parkVehicle(Vehicle vehicle, String entryGate) {
-    // ... existing logic becomes atomic
-}
-```
 
 ### 🔒 Thread Safety Verdict
 
@@ -374,11 +368,27 @@ public synchronized Optional<ParkingTicket> parkVehicle(Vehicle vehicle, String 
 | Ticket ID generation | ✅ Atomic |
 | Map operations | ✅ Concurrent |
 | Value objects | ✅ Immutable |
-| `parkVehicle()` atomicity | ⚠️ Race condition |
+| `parkVehicle()` atomicity | ✅ CAS on slot state, retry next candidate |
 | Observer list | ⚠️ Not synchronized (add-during-iterate) |
-| `pricingStrategy` field | ⚠️ Not `volatile` |
+| `onParkingAvailable` trigger | ✅ Atomic free-slot counter, fires on 0 -> 1 |
+| Observer list / floor lists | ✅ Unmodifiable copies made at one-shot `build()` |
+| `pricingStrategy`, `allocationStrategy` | ✅ `volatile` |
+| Observer callbacks | ⚠️ Run on the calling thread; observers must be thread-safe themselves |
 
-> This is intentional for an LLD demonstration. The race condition is documented as a discussion point for system design interviews.
+> Not handled: the same `Vehicle` can be parked twice (no vehicle -> ticket index). `getAvailableSlots()` is a point-in-time scan, not a transactional view. Slots cannot be added after `build()`.
+
+### Tests
+
+```bash
+mvn test        # JUnit 5; sources stay in the repo root, tests in src/test/java
+```
+
+- `ParkVehicleConcurrencyTest`: 50 threads released by a `CountDownLatch` against 10 slots (`@RepeatedTest(100)`): exactly 10 tickets, 40 rejections, 10 distinct slots. A second test (50 repeats) runs concurrent exits (including double exit of the same ticket) and parks and checks occupied count against live tickets.
+- `ParkingLotSystemTest`: null gate and throwing observer leave no leaked slot or ticket; one-shot builder; full event semantics; 10 threads on 10 slots must all get tickets (guards the retry path); concurrent exits fire `onParkingAvailable` exactly once.
+- `ParkingSlotTest`: CAS fails on an occupied slot, double release is safe.
+- Result on the fixed code: 358 tests (including repeats), 0 failures (Docker, `maven:3.9-eclipse-temurin-21`).
+- Result on the pre-fix code (concurrency test only, 3 runs of 150 repetitions): 61, 72 and 64 failed or errored. Most were `IllegalStateException: Slot is already occupied`; a few were 11 tickets issued for 10 slots.
+- Mutation check: replacing the retry with an immediate `return Optional.empty()` on CAS failure makes the 10-thread/10-slot test fail (72 and 76 failed repetitions in 2 runs of `ParkingLotSystemTest`); the original 50-thread test alone caught that mutation only about 1 in 100.
 
 ---
 
@@ -457,7 +467,7 @@ Ticket ID presented
 # Navigate to the project directory
 cd "LLD-Parking-Lot"
 
-# Compile all Java files
+# Compile all Java files (or `mvn test` to run the tests)
 javac *.java
 
 # Run the demo
@@ -556,7 +566,7 @@ LLD-Parking-Lot/
 | `ReservedState` / `MaintenanceState` | Add new `SlotState` | Medium |
 | `SlotFeature.HANDICAP_ACCESSIBLE` | Extend enum | Low |
 | `SMSNotificationObserver` | Add new `ParkingEventObserver` | Low |
-| Full thread safety | `synchronized` or `ReentrantLock` on `parkVehicle()` | Medium |
+| Thread-safe observers / volatile strategies | `CopyOnWriteArrayList`, `volatile` | Low |
 | Persistent storage | DAO layer beneath `ParkingLotSystem` | High |
 | REST API layer | Spring Boot controller wrapping the façade | High |
 
